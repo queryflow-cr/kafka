@@ -306,7 +306,11 @@ module QueryFlow
         write_line(io, indent, parts.join(' '))
       end
 
+      # Background `RecordBatchStream` that polls a single Kafka partition on an
+      # execution fiber, decodes payloads into `Arrow::RecordBatch`es, and commits
+      # consumer-group offsets when enabled.
       private class KafkaPartitionStream < RecordBatchStream
+        # Output Arrow schema of batches emitted by this partition stream.
         getter schema : Arrow::Schema
 
         @channel : Channel(StreamMessage)
@@ -317,6 +321,8 @@ module QueryFlow
         @transport_mutex = Sync::Mutex.new
         @owned_client : Client? = nil
 
+        # Spawns the background Kafka fetch fiber for `kafka_partition` and wires it
+        # into a bounded stream channel respecting `context.cancellation`.
         def initialize(
           host : String,
           port : Int32,
@@ -366,6 +372,8 @@ module QueryFlow
           end
         end
 
+        # Returns the next `StreamMessage` from the partition channel, raising any
+        # propagated `StreamError` exception or returning `EndOfStream` when closed.
         def next_message : StreamMessage
           return EndOfStream.new if @closed.get
 
@@ -384,6 +392,8 @@ module QueryFlow
           msg
         end
 
+        # Cancels the background poll fiber, closes any owned Kafka client, drains
+        # queued batches, and waits for the producer fiber to exit cleanly.
         def close : Nil
           return if @closed.swap(true)
 
@@ -402,6 +412,7 @@ module QueryFlow
           drain_channel
         end
 
+        # Closes and clears the per-stream `Client` if this stream owns one.
         private def close_owned_client : Nil
           @transport_mutex.synchronize do
             @owned_client.try do |c|
@@ -411,12 +422,14 @@ module QueryFlow
           end
         end
 
+        # Drains any remaining buffered messages from `@channel` and releases queued `Arrow::RecordBatch`es.
         private def drain_channel : Nil
           while (queued = @channel.receive?)
             queued.release if queued.is_a?(Arrow::RecordBatch)
           end
         end
 
+        # Sleeps for `span`, waking early and returning `false` if the stream is closed or cancelled.
         private def sleep_interruptible(span : Time::Span) : Bool
           return false if @closed.get || @cancellation.cancelled?
           select
@@ -427,6 +440,8 @@ module QueryFlow
           end
         end
 
+        # Resolves the initial Kafka fetch offset from `start_offset`, committed `group_id`
+        # offsets, or the partition's earliest available offset.
         private def resolve_start_offset(
           client : Client,
           topic : String,
@@ -449,6 +464,9 @@ module QueryFlow
           client.list_offset(topic, partition, Protocol::EARLIEST_TIMESTAMP)
         end
 
+        # Producer loop run on a background fiber that fetches Kafka record batches,
+        # decodes them into Arrow batches, enforces `fetch` / `stop_offset` bounds, and
+        # optionally commits offsets.
         private def run_producer(
           host : String,
           port : Int32,
@@ -726,6 +744,7 @@ module QueryFlow
         ).write_stream(stream)
       end
 
+      # Serializes a single row of `batch` to JSON and wraps it into an outbound `KafkaRecord`.
       private def build_record(
         batch : Arrow::RecordBatch,
         row : Int32,
@@ -737,6 +756,7 @@ module QueryFlow
         KafkaRecord.new(value: json.to_slice.dup, key: key_bytes, timestamp: timestamp_ms)
       end
 
+      # Extracts the row value at `row` from `col` as UTF-8 key bytes, or `nil` if null or unsupported.
       private def extract_key_bytes(col : Arrow::ColumnArray, row : Int32) : Bytes?
         return nil if col.null?(row)
         case col
